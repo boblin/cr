@@ -83,6 +83,25 @@ pub struct AppConfig {
     /// `/admin/cache/` page to invalidate CDN cache on demand. `None` when the
     /// env vars aren't provisioned — UI hides the purge actions in that case.
     pub cf_cache_purge: Option<CfCachePurgeConfig>,
+    /// One secret-backed administrator identity; missing secrets close every /admin route.
+    pub admin_auth: crate::admin_auth::AdminAuth,
+    /// Premium sdilej.cz account used to stream our own uploads to the
+    /// administrator (issue #799). `None` disables the source entirely.
+    pub sdilej_credentials: Option<SdilejCredentials>,
+}
+
+#[derive(Clone)]
+pub struct SdilejCredentials {
+    pub email: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for SdilejCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdilejCredentials")
+            .field("email", &self.email)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +192,16 @@ impl AppConfig {
             _ => None,
         };
 
+        let sdilej_credentials = match (
+            std::env::var("SDILEJ_EMAIL").ok().filter(|s| !s.is_empty()),
+            std::env::var("SDILEJ_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(email), Some(password)) => Some(SdilejCredentials { email, password }),
+            _ => None,
+        };
+
         Ok(Arc::new(Self {
             database_url,
             port,
@@ -190,6 +219,8 @@ impl AppConfig {
             prehrajto_sources_from_db,
             sledujteto_poc_enabled,
             cf_cache_purge,
+            admin_auth: crate::admin_auth::AdminAuth::from_env()?,
+            sdilej_credentials,
         }))
     }
 }

@@ -31,6 +31,11 @@ uuid = { workspace = true }
 ammonia = "4.1.2"
 urlencoding = { workspace = true }
 regex = "1"
+base64 = { workspace = true }
+sha2 = "0.10"
+subtle = "2"
+argon2 = "0.5"
+hmac = "0.12"
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["http2"] }

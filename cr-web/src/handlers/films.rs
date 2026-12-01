@@ -695,6 +695,35 @@ struct FilmDetailTemplate {
     /// is series creators + directors). Empty when no directors are
     /// linked.
     creators: Vec<super::series::PersonRow>,
+    /// Our own sdilej.cz uploads (issue #799). Filled only for the
+    /// administrator; always empty for anonymous visitors.
+    sdilej_sources: Vec<SdilejSourceRow>,
+}
+
+/// One of our sdilej.cz uploads, shown to the administrator only.
+#[derive(sqlx::FromRow)]
+pub(crate) struct SdilejSourceRow {
+    pub(crate) file_id: i32,
+    pub(crate) file_name: String,
+    pub(crate) size_bytes: Option<i64>,
+}
+
+impl SdilejSourceRow {
+    /// File name without the container extension, e.g. "Film (2001) CZ Dabing".
+    pub(crate) fn title(&self) -> &str {
+        self.file_name
+            .rsplit_once('.')
+            .filter(|(_, ext)| {
+                (2..=4).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .map_or(self.file_name.as_str(), |(stem, _)| stem)
+    }
+
+    pub(crate) fn size_display(&self) -> Option<String> {
+        self.size_bytes
+            .filter(|bytes| *bytes > 0)
+            .map(|bytes| format!("{:.1} GB", bytes as f64 / 1_000_000_000.0))
+    }
 }
 
 // --- Search API types ---
@@ -1084,6 +1113,23 @@ pub async fn films_detail(
         Vec::new()
     });
 
+    let is_admin = state.config.admin_auth.is_admin(&headers);
+    let sdilej_sources = if is_admin && state.sdilej.is_some() {
+        sqlx::query_as::<_, SdilejSourceRow>(
+            "SELECT file_id, file_name, size_bytes FROM film_sdilej_files \
+             WHERE film_id = $1 AND is_alive ORDER BY size_bytes DESC NULLS LAST, file_id",
+        )
+        .bind(film.id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(film_id = film.id, error = ?e, "film_sdilej_files query failed");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+
     let tmpl = FilmDetailTemplate {
         img: state.image_base_url.clone(),
         film,
@@ -1095,8 +1141,17 @@ pub async fn films_detail(
         has_source_sledujteto,
         actors,
         creators,
+        sdilej_sources,
     };
-    Ok(Html(tmpl.render()?).into_response())
+    let mut response = Html(tmpl.render()?).into_response();
+    if is_admin {
+        // Administrator-specific markup must never be stored by a shared cache.
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-store"),
+        );
+    }
+    Ok(response)
 }
 
 /// GET /filmy-online/person/{filename} — proxy person profile photo from R2,
@@ -2162,6 +2217,24 @@ fn not_found_response() -> Response {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sdilej_title_strips_only_real_extensions() {
+        let row = |name: &str| super::SdilejSourceRow {
+            file_id: 1,
+            file_name: name.to_string(),
+            size_bytes: Some(1_500_000_000),
+        };
+        assert_eq!(
+            row("Lví král (1994) CZ Dabing.mp4").title(),
+            "Lví král (1994) CZ Dabing"
+        );
+        assert_eq!(row("Dr. No").title(), "Dr. No");
+        assert_eq!(row("Mr. Bean (1997).mkv").title(), "Mr. Bean (1997)");
+        assert_eq!(row("Film").title(), "Film");
+        assert_eq!(row("x.mp4").size_display().as_deref(), Some("1.5 GB"));
+    }
+
     use super::{FilmsQuery, FilmsSearchMode, is_active_search, normalize_query};
 
     #[test]

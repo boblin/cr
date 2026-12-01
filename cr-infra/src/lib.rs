@@ -14,6 +14,7 @@
 
 pub mod r2;
 pub mod repositories;
+pub mod sdilej;
 pub mod streamtape;
 pub mod video;
 pub mod video_library;
