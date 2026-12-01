@@ -38,6 +38,13 @@ struct Credentials {
 
 const SESSION_COOKIE: &str = "cr_admin";
 const SESSION_TTL_SECS: u64 = 30 * 24 * 3600;
+/// Script-readable hint that only toggles the header logout button. It grants
+/// nothing: every privileged check uses the signed HttpOnly session cookie.
+const UI_HINT_COOKIE: &str = "cr_admin_ui";
+/// Set by logout. Browsers keep resending cached Basic credentials, so the
+/// next /admin request is challenged once (and the marker cleared) to force a
+/// real password prompt instead of a silent re-login.
+const LOGOUT_MARKER_COOKIE: &str = "cr_admin_logout";
 
 impl std::fmt::Debug for AdminAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -97,14 +104,19 @@ impl AdminAuth {
         let Some(credentials) = &self.credentials else {
             return false;
         };
-        headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(';'))
-            .filter_map(|pair| pair.trim().strip_prefix(SESSION_COOKIE)?.strip_prefix('='))
+        cookie_values(headers, SESSION_COOKIE)
             .any(|token| verify_session(&credentials.session_key, token, unix_now()))
     }
+}
+
+/// Values of every cookie called `name` in the request's `Cookie` headers.
+fn cookie_values<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(move |pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 fn unix_now() -> u64 {
@@ -144,6 +156,69 @@ fn verify_session(key: &[u8; 32], token: &str, now: u64) -> bool {
         return false;
     };
     session_mac(key, expires).verify_slice(&tag).is_ok()
+}
+
+fn ui_hint_cookie() -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{UI_HINT_COOKIE}=1; Path=/; Max-Age={SESSION_TTL_SECS}; Secure; SameSite=Lax"
+    ))
+    .expect("UI hint cookie is ASCII")
+}
+
+/// `POST /odhlasit` — ends the administrator session and returns to `next`.
+pub async fn logout(
+    headers: HeaderMap,
+    axum::extract::Form(form): axum::extract::Form<LogoutForm>,
+) -> Response {
+    if headers
+        .get("Sec-Fetch-Site")
+        .is_some_and(|value| value == "cross-site")
+    {
+        return private((
+            StatusCode::FORBIDDEN,
+            "Odhlášení musí proběhnout z tohoto webu.",
+        ));
+    }
+    let mut response = private((
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, safe_return_path(form.next.as_deref()))],
+    ));
+    let cookies = response.headers_mut();
+    for cookie in [
+        format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"),
+        format!("{UI_HINT_COOKIE}=; Path=/; Max-Age=0; Secure; SameSite=Lax"),
+        format!(
+            "{LOGOUT_MARKER_COOKIE}=1; Path=/admin; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax"
+        ),
+    ] {
+        cookies.append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).expect("logout cookies are ASCII"),
+        );
+    }
+    response
+}
+
+#[derive(serde::Deserialize)]
+pub struct LogoutForm {
+    next: Option<String>,
+}
+
+/// Only same-site absolute paths; anything else (including `//host` and
+/// `/\host`, which browsers treat as other origins) falls back to `/`.
+fn safe_return_path(next: Option<&str>) -> String {
+    match next {
+        Some(path)
+            if path.starts_with('/')
+                && !path.starts_with("//")
+                && !path.starts_with("/\\")
+                && !path.chars().any(|c| c.is_control())
+                && !is_admin_path(path.split(['?', '#']).next().unwrap_or(path)) =>
+        {
+            path.to_string()
+        }
+        _ => "/".to_string(),
+    }
 }
 
 fn session_cookie(key: &[u8; 32]) -> HeaderValue {
@@ -273,6 +348,19 @@ pub async fn require_admin(
             "Přihlášení do administrace zatím není nastavené.",
         ));
     };
+    if cookie_values(request.headers(), LOGOUT_MARKER_COOKIE)
+        .next()
+        .is_some()
+    {
+        let mut response = challenge();
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_static(
+                "cr_admin_logout=; Path=/admin; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
+            ),
+        );
+        return response;
+    }
     let Some((username, password)) = credentials(request.headers()) else {
         return challenge();
     };
@@ -310,6 +398,9 @@ pub async fn require_admin(
     response
         .headers_mut()
         .append(header::SET_COOKIE, session_cookie(&session_key));
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, ui_hint_cookie());
     response
 }
 
@@ -417,6 +508,135 @@ mod tests {
             .await
             .unwrap();
         assert!(!failed.headers().contains_key(header::SET_COOKIE));
+    }
+
+    fn set_cookies(response: &Response) -> Vec<String> {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn login_also_sets_the_ui_hint_cookie() {
+        let response = app(configured())
+            .oneshot(
+                authenticated("/admin", USERNAME, PASSWORD)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookies = set_cookies(&response);
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("cr_admin=") && c.contains("HttpOnly"))
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("cr_admin_ui=1") && !c.contains("HttpOnly"))
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_clears_the_session_and_forces_one_fresh_password_prompt() {
+        let auth = configured();
+        let logout_app = Router::new().route("/odhlasit", axum::routing::post(logout));
+        let response = logout_app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/odhlasit")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("next=%2Ffilmy-online%2Flvi-kral%2F"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/filmy-online/lvi-kral/"
+        );
+        let cookies = set_cookies(&response);
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("cr_admin=;") && c.contains("Max-Age=0"))
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("cr_admin_ui=;") && c.contains("Max-Age=0"))
+        );
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with("cr_admin_logout=1") && c.contains("Path=/admin"))
+        );
+
+        // Cached Basic credentials are refused once while the marker exists…
+        let challenged = app(auth.clone())
+            .oneshot(
+                authenticated("/admin", USERNAME, PASSWORD)
+                    .header(header::COOKIE, "cr_admin_logout=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(challenged.status(), StatusCode::UNAUTHORIZED);
+        assert!(challenged.headers().contains_key(header::WWW_AUTHENTICATE));
+        assert!(
+            set_cookies(&challenged)
+                .iter()
+                .any(|c| c.starts_with("cr_admin_logout=;"))
+        );
+        // …and the re-entered password works once the marker is gone.
+        let again = app(auth)
+            .oneshot(
+                authenticated("/admin", USERNAME, PASSWORD)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::OK);
+
+        let cross_site = logout_app
+            .oneshot(
+                axum::http::Request::post("/odhlasit")
+                    .header("Sec-Fetch-Site", "cross-site")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn logout_returns_only_to_safe_same_site_paths() {
+        assert_eq!(
+            safe_return_path(Some("/filmy-online/x/?a=1")),
+            "/filmy-online/x/?a=1"
+        );
+        for unsafe_next in [
+            None,
+            Some(""),
+            Some("https://evil.example/"),
+            Some("//evil.example/"),
+            Some("/\\evil.example/"),
+            Some("/admin/"),
+            Some("/admin?x=1"),
+            Some("/a\nb"),
+        ] {
+            assert_eq!(safe_return_path(unsafe_next), "/", "{unsafe_next:?}");
+        }
     }
 
     #[test]

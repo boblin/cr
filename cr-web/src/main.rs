@@ -510,6 +510,8 @@ async fn main() -> Result<()> {
             "/prirodni-koupaliste/",
             axum::routing::get(handlers::pools_by_category),
         )
+        // Administrator logout (#803); outside /admin so it needs no Basic auth.
+        .route("/odhlasit", axum::routing::post(admin_auth::logout))
         .route("/img/{*path}", axum::routing::get(img_proxy::img_proxy))
         .nest_service("/static", ServeDir::new(&state.config.static_dir))
         .fallback(axum::routing::get(handlers::resolve_path));
