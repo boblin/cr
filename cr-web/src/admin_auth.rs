@@ -42,8 +42,10 @@ const SESSION_TTL_SECS: u64 = 30 * 24 * 3600;
 /// nothing: every privileged check uses the signed HttpOnly session cookie.
 const UI_HINT_COOKIE: &str = "cr_admin_ui";
 /// Set by logout. Browsers keep resending cached Basic credentials, so the
-/// next /admin request is challenged once (and the marker cleared) to force a
-/// real password prompt instead of a silent re-login.
+/// next /admin request shows a plain "logged out" page (clearing the marker)
+/// instead of silently starting a new session. It must not answer 401: Chrome
+/// does not store cookies from a 401 that opens the password dialog, so the
+/// marker would survive and lock the administrator out.
 const LOGOUT_MARKER_COOKIE: &str = "cr_admin_logout";
 
 impl std::fmt::Debug for AdminAuth {
@@ -289,6 +291,21 @@ fn private(response: impl IntoResponse) -> Response {
     response
 }
 
+fn logged_out_page() -> Response {
+    private((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        "<!doctype html><html lang=\"cs\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <link rel=\"icon\" href=\"/static/favicon.svg\" type=\"image/svg+xml\">\
+         <title>Odhlášeno</title></head>\
+         <body style=\"font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem\">\
+         <h1>Byl jste odhlášen z administrace</h1>\
+         <p><a href=\"/admin/\">Přihlásit znovu</a> · <a href=\"/\">Zpět na web</a></p>\
+         </body></html>",
+    ))
+}
+
 fn challenge() -> Response {
     let mut response = private((
         StatusCode::UNAUTHORIZED,
@@ -352,7 +369,7 @@ pub async fn require_admin(
         .next()
         .is_some()
     {
-        let mut response = challenge();
+        let mut response = logged_out_page();
         response.headers_mut().append(
             header::SET_COOKIE,
             HeaderValue::from_static(
@@ -578,7 +595,8 @@ mod tests {
                 .any(|c| c.starts_with("cr_admin_logout=1") && c.contains("Path=/admin"))
         );
 
-        // Cached Basic credentials are refused once while the marker exists…
+        // While the marker exists, cached Basic credentials only reach a
+        // "logged out" page (no new session) that clears the marker…
         let challenged = app(auth.clone())
             .oneshot(
                 authenticated("/admin", USERNAME, PASSWORD)
@@ -588,14 +606,22 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(challenged.status(), StatusCode::UNAUTHORIZED);
-        assert!(challenged.headers().contains_key(header::WWW_AUTHENTICATE));
+        // Never 401 here: Chrome drops cookies from a 401 that opens the
+        // password dialog, which would keep the marker forever (lockout).
+        assert_eq!(challenged.status(), StatusCode::OK);
+        assert!(!challenged.headers().contains_key(header::WWW_AUTHENTICATE));
+        let marker_page = set_cookies(&challenged);
         assert!(
-            set_cookies(&challenged)
+            marker_page
                 .iter()
                 .any(|c| c.starts_with("cr_admin_logout=;"))
         );
-        // …and the re-entered password works once the marker is gone.
+        assert!(
+            !marker_page
+                .iter()
+                .any(|c| c.starts_with("cr_admin=") || c.starts_with("cr_admin_ui=1"))
+        );
+        // …so the next /admin request logs in normally.
         let again = app(auth)
             .oneshot(
                 authenticated("/admin", USERNAME, PASSWORD)
