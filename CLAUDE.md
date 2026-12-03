@@ -9,9 +9,9 @@ Every code change in this repo goes through FOUR stages, in this exact order. Ne
 1. **Local implementation** — edit code on the feature branch.
 2. **Local verification** — build + run locally (`cargo check`, `cargo test`, `cargo run -p cr-web`, unit tests for Python scripts). The change MUST work end-to-end on the dev environment before moving on.
 3. **Production deploy + verification** — cross-compile, scp binary (or rsync Python), restart the web container, then **open Playwright against `https://ceskarepublika.wiki` from the local PC** and exercise the feature as a real user (see "Playwright Testing Rules" below). Fix any issues locally, redeploy, re-verify until prod is green.
-4. **PR + code review + merge** — ONLY after step 3 is green: `git push`, `gh pr create`, wait for CI + Copilot review, address comments, merge.
+4. **PR + self-review + merge** — ONLY after step 3 is green: `git push`, `gh pr create`, review the diff yourself, run the CI checks locally, merge. **Never wait for a Copilot/external code review** (see "Code review — do it yourself" below).
 
-**Why this order matters:** Opening a PR before prod verification means Copilot reviews code that will likely need more fixes once it's been tested on production — triggering a PR-fix-review-fix cycle. Testing on prod first means Copilot reviews the final working version **once**. It also prevents "issue hotová" messages after a merged PR when the actual feature is still broken on the live site.
+**Why this order matters:** Opening a PR before prod verification means reviewing code that will likely need more fixes once it's been tested on production. Testing on prod first means the review covers the final working version **once**. It also prevents "issue hotová" messages after a merged PR when the actual feature is still broken on the live site.
 
 **Concrete don'ts:**
 - Do NOT `gh pr create` before you have paste-ready "deployed + Playwright-verified" evidence for the PR body's Test plan.
@@ -23,7 +23,7 @@ Every code change in this repo goes through FOUR stages, in this exact order. Ne
 **An issue is NOT done after creating a PR.** An issue is done ONLY after ALL of these:
 1. PR created and pushed
 2. CI passes (build, tests, clippy, format)
-3. Code review addressed
+3. Self code review done (you reviewed the full diff yourself)
 4. PR merged to main
 5. Deploy to production succeeds
 6. **Playwright end-to-end test against production (see below)**
@@ -72,29 +72,32 @@ Before marking any UI change as done, EVERY visible element on the page must be 
 - Docker image must be minimal — only production binary + static assets + data
 - No Python, no test frameworks, no browsers on the server
 
-**Code review feedback is push-based via FIFO pipes — no CronCreate polling needed.**
-Code review events arrive automatically via event files + FIFO wake. Claude Code wakes instantly from idle when events arrive.
-
 **NEVER close a GitHub issue before production verification.** Closing an issue means the work is DONE and verified on production. The sequence is:
 1. PR merged → local deploy → Playwright verifies → THEN close issue
 2. If Playwright shows the changes are NOT visible or broken → fix, push, new PR → repeat
 
 **NEVER use `gh issue close` before Playwright confirms the changes work on production.**
 
-**Branch protection is enabled on main.** Required CI checks: Check & Clippy, Format, Test.
+## CRITICAL — Code review: do it yourself, never wait (MANDATORY)
 
-**Copilot review — rely on the ghnotify classifier, not on polling.** The ghnotify classifier now emits an explicit next-action hint on every wake, so the old "check the Agent check-run yourself" dance is no longer needed.
+**Copilot / external code review is no longer used in this repo, and GitHub Actions are disabled** (`gh api repos/Olbrasoft/cr/actions/permissions` → `enabled: false`). No `code-review-complete` or `ci-success` wake will ever arrive. **Never wait, poll, sleep or schedule wakeups for a review or for CI** — keep working.
 
-- **Draft PRs are NOT reviewed by Copilot.** Copilot skips draft PRs entirely — no `code-review-complete` wake will ever arrive while the PR is in draft state. If you want a review, you MUST run `gh pr ready <pr>` to mark it as ready-for-review. Do NOT sit waiting for a review wake on a draft; either mark it ready (to get a review) or merge it directly (if intentionally skipping review).
-- **First push on a brand-new PR** (listed first because it's the most common wrong-merge trap): wait for Copilot's initial `code-review-complete` wake before merging. Do NOT merge on the first `ci-success` alone. Copilot finds something to fix ~92% of the time on that first look.
-- **`ci-success` wake with `pr!=none` after the initial Copilot review has already completed** → merge **now**: `gh pr merge <pr> --squash` (append `--delete-branch` if the branch is safe to delete). Do NOT poll for a Copilot re-review and do NOT wait for an `Agent` check-run to appear. Copilot reviews each PR once automatically; follow-up pushes won't produce another review unless you explicitly request one (`/copilot review` comment — reserve for *substantial* new changes).
-- **`ci-failure` wake** → diagnose AND fix, push. Do NOT stop at "pre-existing skip" or similar excuses; that is the failure mode this rule prevents.
-- **`code-review-complete` wake** → read comments with `gh pr view <pr> --comments` (which includes the review body/summary and any top-level discussion, not only inline threads), address ALL, push. The next `ci-success` wake will tell you to merge.
+After the PR is created (prod already verified in step 3):
+1. **Review the full diff yourself** (`git diff origin/main...HEAD`): correctness, error paths, security (auth, secrets, injection), public-vs-admin data leaks, caching headers, migrations (new file, never edit applied ones), CLAUDE.md/AGENTS.md rules. Fix what you find, re-verify, push.
+2. **Run the CI checks locally**, exactly as `.github/workflows/ci.yml` does:
+   ```bash
+   export SQLX_OFFLINE=true
+   cargo check --workspace --locked
+   cargo clippy --workspace --locked -- -D warnings
+   cargo fmt --check --all
+   cargo test --workspace --locked
+   ```
+3. **Merge immediately** when all of the above are green. Branch protection still lists the required checks (Check & Clippy, Format, Test), which can never report while Actions are off, so merge as admin: `gh pr merge <pr> --squash --admin --delete-branch`.
+4. Paste the local check results and your review findings into the PR (comment or body) so the merge is auditable.
 
 **Progress notifications should say:**
-- After PR: "PR vytvořen, CI běží. Sleduji pipeline." (NOT "Issue hotová")
-- Merge blocked: "Merge blokován — čekám na dokončení checks." (NOT "merguju")
-- After merge: "PR mergnut, deployuji lokálně." (NOT "Issue hotová")
+- After PR: "PR vytvořen, dělám vlastní review a lokální kontroly." (NOT "Issue hotová", NOT "čekám na review")
+- After merge: "PR mergnut." (NOT "Issue hotová")
 - After local deploy + verify OK: "Issue #N hotová — změny ověřeny na produkci: [what was verified]" → THEN close issue
 
 ## Startup — Edge Browser (MANDATORY)
@@ -310,39 +313,23 @@ Hierarchical FK chain: `municipality.orp_id → orp.district_id → district.reg
 
 ### Issue-Driven Development with Local Deploy
 
-All work is **issue-driven**. CI checks run on GitHub, **deploy runs locally** from the developer's machine.
-
-**Code review feedback is push-based via FIFO pipes** — no CronCreate polling needed.
+All work is **issue-driven**. CI checks and code review are done **locally by the agent** (GitHub Actions are disabled, no Copilot review); **deploy runs locally** from the developer's machine.
 
 #### Full Lifecycle
 
 1. **Plan** — Create GitHub issues (use `github-issues` skill for parent + sub-issues)
 2. **Implement** — Create feature branch, write code, test locally
-3. **PR** — Push branch, create PR → CI checks ("Check & Clippy", fmt, test) + Copilot code review run on GitHub
-4. **Continue working** — Start next issue while CI/review runs (pipeline processing)
-5. *(FIFO push)* Code review completes → `wake-claude.sh` wakes session by branch → read comments, fix, push
-6. CI passes + review done → merge PR
-7. **Local deploy** — Pull main, cross-compile locally, upload binary to VPS (~20s)
-8. **Playwright verify** — Test issue-specific changes on production
-9. Notify result → close issue
-
-#### FIFO-Based Push Wake Notifications
-
-Code review events arrive automatically. No polling, no inotifywait, no flock.
-
-**Code review notification:**
-`gh webhook forward` service receives `pull_request_review` events via WebSocket → `webhook-receiver.py` writes event file + calls `wake-claude.sh Olbrasoft/cr {branch}` → wakes ONLY the session on that PR's branch.
-
-**How to react to push events:**
-
-| Event | Status | Action |
-|---|---|---|
-| `code-review-complete` | `commented` | Read comments: `gh api repos/Olbrasoft/cr/pulls/{PR}/comments`. Fix ALL. Push. |
+3. **Deploy + Playwright verify** on production (see "Change Workflow Order")
+4. **PR** — push branch, create PR
+5. **Self-review + local CI checks** (see "Code review: do it yourself") → fix, push
+6. **Merge immediately** — `gh pr merge <pr> --squash --admin --delete-branch`; never wait for an external review or CI wake
+7. If the merged code differs from what was deployed in step 3, redeploy and re-verify
+8. Notify result → close issue (with the user's approval)
 
 #### Parent Issues with Sub-Issues (Pipeline Processing)
 
 Follow [Continuous PR Processing Workflow](~/GitHub/Olbrasoft/engineering-handbook/development-guidelines/workflow/continuous-pr-processing-workflow.md):
-- **Independent sub-issues**: start next issue immediately after creating PR (don't wait for review)
+- **Independent sub-issues**: start next issue immediately after merging the previous PR (there is no review to wait for)
 - **Dependent sub-issues**: wait for previous PR to be merged before starting next
 - After ALL sub-issues done: deploy and verify all changes on production
 

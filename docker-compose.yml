@@ -19,12 +19,23 @@ services:
   web:
     build: .
     restart: unless-stopped
+    # Keep headroom above the default 1024 descriptors; idle sockets are also expired.
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 524288
     ports:
       - "80:3000"
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
       RUST_LOG: info
       STATIC_DIR: /app/static
+      # Single administrator identity for every /admin route (#800).
+      ADMIN_AUTH_USERNAME: ${ADMIN_AUTH_USERNAME:-}
+      ADMIN_AUTH_PASSWORD_HASH: ${ADMIN_AUTH_PASSWORD_HASH:-}
+      # Premium sdilej.cz account for the admin-only film source (#799).
+      SDILEJ_EMAIL: ${SDILEJ_EMAIL:-}
+      SDILEJ_PASSWORD: ${SDILEJ_PASSWORD:-}
       YTDLP_PROXY: ${YTDLP_PROXY:-}
       YTDLP_COOKIES: ${YTDLP_COOKIES:-}
       CZ_PROXY_URL: ${CZ_PROXY_URL:-}

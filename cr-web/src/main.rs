@@ -16,17 +16,26 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
+mod admin_auth;
 mod cache;
 mod config;
 mod error;
 mod handlers;
 mod img_proxy;
+mod server;
 mod state;
 
 use state::{AppState, GeoJsonIndex};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("hash-admin-password") {
+        let mut password = String::new();
+        std::io::stdin().read_line(&mut password)?;
+        let password = password.trim_end_matches(['\r', '\n']);
+        println!("{}", admin_auth::hash_password(password.as_bytes())?);
+        return Ok(());
+    }
     tracing_subscriber::fmt::init();
 
     dotenvy::dotenv().ok();
@@ -98,6 +107,13 @@ async fn main() -> Result<()> {
     // doesn't report `Ready` for a file that's already been reaped.
     let _cleanup_task = handlers::video_api::spawn_temp_video_cleanup_loop(video_downloads.clone());
 
+    let sdilej = match &config.sdilej_credentials {
+        Some(creds) => Some(Arc::new(cr_infra::sdilej::SdilejClient::new(
+            creds.email.clone(),
+            creds.password.clone(),
+        )?)),
+        None => None,
+    };
     let state = AppState {
         image_base_url: config.image_base_url.clone(),
         config,
@@ -138,6 +154,11 @@ async fn main() -> Result<()> {
         // to a single import worth. 64 entries is enough for the realistic
         // filter cohort (default + genre + year combos seen in CF logs).
         listing_count_cache: cache::BoundedTtlCache::new(64, std::time::Duration::from_secs(60)),
+        sdilej,
+        sdilej_stream_cache: cache::BoundedTtlCache::new(
+            2000,
+            std::time::Duration::from_secs(20 * 60),
+        ),
     };
 
     // API routes with CORS
@@ -268,10 +289,16 @@ async fn main() -> Result<()> {
     // `POST /services/add-file-link`. That call works from any ASN
     // (including Hetzner AS24940) so no proxy is needed and traffic is
     // driven by real user clicks, not a diagnostic page.
-    let api_routes = api_routes.route(
-        "/sledujteto/resolve",
-        axum::routing::get(handlers::movies_api::sledujteto_resolve),
-    );
+    let api_routes = api_routes
+        .route(
+            "/sledujteto/resolve",
+            axum::routing::get(handlers::movies_api::sledujteto_resolve),
+        )
+        // Administrator-only sdilej.cz source (issue #799); 404 for everyone else.
+        .route(
+            "/sdilej/resolve",
+            axum::routing::get(handlers::movies_api::sdilej_resolve),
+        );
 
     // `/sledujteto/search` hits the sledujteto.cz search API on every call
     // and has no cache; keep it behind SLEDUJTETO_POC_ENABLED so only the
@@ -491,12 +518,18 @@ async fn main() -> Result<()> {
             "/prirodni-koupaliste/",
             axum::routing::get(handlers::pools_by_category),
         )
+        // Administrator logout (#803); outside /admin so it needs no Basic auth.
+        .route("/odhlasit", axum::routing::post(admin_auth::logout))
         .route("/img/{*path}", axum::routing::get(img_proxy::img_proxy))
         .nest_service("/static", ServeDir::new(&state.config.static_dir))
         .fallback(axum::routing::get(handlers::resolve_path));
     let port = state.config.port;
     let app = app
         .layer(CompressionLayer::new())
+        .layer(axum::middleware::from_fn_with_state(
+            state.config.admin_auth.clone(),
+            admin_auth::require_admin,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
@@ -504,9 +537,7 @@ async fn main() -> Result<()> {
     tracing::info!("Listening on {addr}");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    server::serve(listener, app, shutdown_signal()).await;
 
     Ok(())
 }

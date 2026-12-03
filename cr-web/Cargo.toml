@@ -11,6 +11,7 @@ cr-domain = { workspace = true }
 cr-app = { workspace = true }
 cr-infra = { workspace = true }
 axum = { workspace = true }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"] }
 tokio = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
@@ -30,7 +31,14 @@ uuid = { workspace = true }
 ammonia = "4.1.2"
 urlencoding = { workspace = true }
 regex = "1"
+base64 = { workspace = true }
+sha2 = "0.10"
+subtle = "2"
+argon2 = "0.5"
+hmac = "0.12"
 
 [dev-dependencies]
+reqwest = { workspace = true, features = ["http2"] }
+futures-util = "0.3"
 tempfile = "3"
 filetime = "0.2"

@@ -81,6 +81,10 @@
             {% if has_source_sledujteto %}
             <button class="source-tab source-tab-sledujteto{% if !has_source_sktorrent && !has_source_prehrajto %} active{% endif %}" data-provider="sledujteto" onclick="onTabClick(this)" aria-label="Zdroj 3: sledujteto.cz">3</button>
             {% endif %}
+            {# Administrator-only source (#799); the list is empty for everyone else. #}
+            {% if !sdilej_sources.is_empty() %}
+            <button class="source-tab source-tab-sdilej{% if video_sources_for_badges.is_empty() %} active{% endif %}" data-provider="sdilej" onclick="onTabClick(this)" aria-label="Zdroj 4">4</button>
+            {% endif %}
         </div>
 
         {# Video player — auto-select best available quality #}
@@ -273,6 +277,32 @@
     </div>
     {% endif %}
 
+    {% if !sdilej_sources.is_empty() %}
+    <div class="sources-section" id="admin-sources-section">
+        <h3>Zdroj 4 (jen pro administrátora)</h3>
+        <div class="sources-list">
+            {% for sd in sdilej_sources %}
+            <div class="source-row source-row-sdilej"
+                 data-provider="sdilej"
+                 data-external-id="{{ sd.file_id }}"
+                 data-playback-id="{{ sd.file_id }}"
+                 role="button"
+                 tabindex="0"
+                 onclick="playSource(this)"
+                 onkeydown="onSourceRowKeydown(event, this)">
+                <div class="source-row-main">
+                    <span class="source-row-title">{{ sd.title() }}</span>
+                    {% match sd.size_display() %}{% when Some with (size) %}
+                    <span class="source-row-badges"><span class="source-row-res">{{ size }}</span></span>
+                    {% when None %}{% endmatch %}
+                </div>
+                <span class="source-row-play" aria-hidden="true">&#9654;</span>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
     {% if !creators.is_empty() %}
     <section class="crew-section">
         <h3>Tvůrci</h3>
@@ -354,6 +384,7 @@
 .source-tab.active.source-tab-sktorrent { background: #11457E; color: #fff; }
 .source-tab.active.source-tab-prehrajto { background: #D7141A; color: #fff; }
 .source-tab.active.source-tab-sledujteto { background: #C5A059; color: #1a1a1a; }
+.source-tab.active.source-tab-sdilej { background: #2E7D32; color: #fff; }
 .source-tab.loading { background: #555; cursor: wait; }
 .player-panel { background: #000; border-radius: 0 0 10px 10px; overflow: hidden; }
 .player-panel video { display: block; width: 100%; max-height: 540px; background: #000; }
@@ -442,6 +473,7 @@ a.meta-badge:hover { filter: brightness(1.1); }
 .source-row.source-row-sktorrent { border-left-color: #11457E; }
 .source-row.source-row-prehrajto { border-left-color: #D7141A; }
 .source-row.source-row-sledujteto { border-left-color: #C5A059; }
+.source-row.source-row-sdilej { border-left-color: #2E7D32; }
 .source-row.loading { opacity: 0.55; cursor: wait; }
 .source-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.25rem; }
 .source-row-title {
@@ -574,6 +606,8 @@ function playSource(row) {
         playPrehrajtoUrl(playbackId, onDone);
     } else if (provider === 'sledujteto') {
         playSledujtetoFile(playbackId, onDone);
+    } else if (provider === 'sdilej') {
+        playSdilejFile(playbackId, onDone);
     } else {
         onDone();
     }
@@ -707,6 +741,28 @@ function playPrehrajtoUrl(url, onDone) {
             if (data.subtitles && data.subtitles.length) {
                 addSubtitles(player, data.subtitles);
             }
+        })
+        .catch(function() {
+            if (onDone) onDone();
+            if (status) status.textContent = 'Zdroj nedostupný';
+        });
+}
+
+/* Administrator-only source (#799): the server resolves a premium stream
+   URL for our own upload; the endpoint answers 404 without the admin cookie. */
+function playSdilejFile(fileId, onDone) {
+    var status = document.getElementById('source-status');
+    if (status) status.textContent = 'Načítání...';
+    return fetch('/api/sdilej/resolve?id=' + encodeURIComponent(fileId), { credentials: 'same-origin' })
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            if (onDone) onDone();
+            if (!data.success || !data.video_url) {
+                if (status) status.textContent = data.error || 'Zdroj nedostupný';
+                return;
+            }
+            playUrl(data.video_url, 'mp4');
+            if (status) status.textContent = '';
         })
         .catch(function() {
             if (onDone) onDone();

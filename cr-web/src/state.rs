@@ -82,6 +82,12 @@ pub struct AppState {
     /// key is the full SQL count query plus its bound parameters, so
     /// filtered variants are cached independently without ever colliding.
     pub listing_count_cache: BoundedTtlCache<String, i64>,
+    /// Authenticated sdilej.cz client (admin-only source, issue #799).
+    /// `None` when `SDILEJ_EMAIL` / `SDILEJ_PASSWORD` are not configured.
+    pub sdilej: Option<Arc<cr_infra::sdilej::SdilejClient>>,
+    /// Resolved premium stream URLs keyed by sdilej.cz file id. Each one
+    /// embeds a session token that expires, so entries live 20 minutes.
+    pub sdilej_stream_cache: BoundedTtlCache<i32, String>,
 }
 
 /// Cached resolved CDN URL for a single prehraj.to upload.
