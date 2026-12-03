@@ -1192,6 +1192,7 @@ struct PersonFilmRow {
 struct PersonFilmsTemplate {
     /// Image base URL — used by `base.html`'s shared footer (`{{ img }}`).
     img: String,
+    person_id: i32,
     person_name: String,
     profile_filename: Option<String>,
     /// Films where this person is credited as an actor (with the role name).
@@ -1234,6 +1235,8 @@ pub async fn films_person(
         "SELECT {PERSON_FILM_COLUMNS}, fa.character_name \
          FROM films f JOIN film_actors fa ON fa.film_id = f.id \
          WHERE fa.person_id = $1 \
+           AND EXISTS (SELECT 1 FROM video_sources vs \
+                       WHERE vs.film_id = f.id AND vs.is_alive) \
          ORDER BY f.year DESC NULLS LAST, f.title"
     ))
     .bind(person_id)
@@ -1248,6 +1251,8 @@ pub async fn films_person(
         "SELECT {PERSON_FILM_COLUMNS}, NULL::varchar AS character_name \
          FROM films f JOIN film_directors fd ON fd.film_id = f.id \
          WHERE fd.person_id = $1 \
+           AND EXISTS (SELECT 1 FROM video_sources vs \
+                       WHERE vs.film_id = f.id AND vs.is_alive) \
          ORDER BY f.year DESC NULLS LAST, f.title"
     ))
     .bind(person_id)
@@ -1267,6 +1272,7 @@ pub async fn films_person(
 
     let tmpl = PersonFilmsTemplate {
         img: state.image_base_url.clone(),
+        person_id,
         person_name,
         profile_filename,
         acting_films,
